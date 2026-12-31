@@ -13,6 +13,13 @@ anyone's `deviceId`/FID**. The server mints a deterministic `deviceId` per user 
 over the email), stable and surviving a phone switch because it doesn't live on the
 phone. That makes the beta "username + password once and done".
 
+That works when the account was **never bound to the official app** (first login wins).
+If someone already uses the official **ENTRENATE MVD** app, the synthetic id gets
+`blocked_case_b` (the trusted device is their phone). For that case there's a **deviceId
+capture wizard** (`entrenate_capture_*`) that grabs the phone's already-trusted real
+`deviceId` so the MCP presents itself as that device — see
+[deviceId capture wizard](#deviceid-capture-wizard-blocked_case_b).
+
 ## Tools
 
 | Tool | What it does |
@@ -22,6 +29,9 @@ phone. That makes the beta "username + password once and done".
 | `entrenate_status()` | State of what's stored: account, `deviceId`, whether there's a password in Keychain, cached token, centers. No secrets. |
 | `entrenate_forget(nickname?)` | Deletes the Keychain password + config + cached token. |
 | `entrenate_login_check(nickname, password, device_id?)` | "Raw" login without persisting (returns `profiles[]`, `raw`, etc.). Useful to diagnose the device state. |
+| `entrenate_capture_start(port?)` | Starts the deviceId capture wizard: spins up a local mitmproxy so you can grab the phone's real `deviceId`. Returns the proxy host/port + step-by-step. |
+| `entrenate_capture_status(capture_id?)` | Checks the wizard: whether the proxy is still up and whether the `deviceId` was captured yet. |
+| `entrenate_capture_stop(capture_id?, save?, nickname?)` | Ends the wizard: kills the proxy, saves the captured `deviceId`, cleans up temp files (and re-verifies login if a password is stored). |
 | `entrenate_reservations(token?, center_id?, nickname?, include_raw?)` | Lists **my booked classes** (upcoming bookings + wait queue). |
 | `entrenate_calendar(date, token?, center_id?, nickname?, end_date?, include_raw?)` | Lists calendar classes to book (a day or a range, `YYYY-MM-DD`). |
 | `entrenate_class_details(id_schedule, token?, center_id?, nickname?)` | Detail of a class (seats, positions, guests). |
@@ -77,7 +87,9 @@ the raw JSON in `raw`.
 
 - **`usable`** → the device is linked to that account, login OK.
 - **`blocked_case_b`** → the account is already linked to ANOTHER device (typically the
-  official app). Not self-serve: you must ask the gym to unlink it.
+  official app). Self-serve path: run the [deviceId capture
+  wizard](#deviceid-capture-wizard-blocked_case_b) to grab the phone's real `deviceId`
+  (no need to ask the gym to unlink).
 - **`error`** → invalid credentials or an unexpected response.
 
 ### Booking / canceling: requires SignalR
@@ -105,6 +117,8 @@ rule (e.g. *"Ya has reservado plaza en ese horario"*, no seats, out of window),
 
 - [`uv`](https://docs.astral.sh/uv/) (already installed). It resolves deps on its own via
   the PEP 723 block inside `server.py` — no venv or `pip install` needed.
+- **Optional:** [`mitmproxy`](https://mitmproxy.org/) (`brew install mitmproxy`) — only
+  needed for the [deviceId capture wizard](#deviceid-capture-wizard-blocked_case_b).
 
 ## Install / update from the repo
 
@@ -169,6 +183,35 @@ its `exp` from the client. So the reconnect is **reactive**:
 
 `entrenate_status()` shows what's stored; `entrenate_forget()` wipes everything.
 
+## deviceId capture wizard (`blocked_case_b`)
+
+If the synthetic `deviceId` returns `blocked_case_b`, the account is already bound to the
+official app (its trusted device is the phone). Instead of asking the gym to unlink,
+capture the phone's **already-trusted** `deviceId` and store it as our own — the phone and
+the MCP then coexist under the same id. The `deviceId` travels in the request **body** of
+the login (and magic-link / 2FA / change-center) flows, so we sniff it with a local proxy.
+
+**Requires `mitmdump`** (`brew install mitmproxy`). Flow (the MCP drives it
+conversationally):
+
+1. `entrenate_capture_start()` → spins up `mitmdump` on your Mac and returns the LAN
+   `proxy_host:proxy_port` plus the steps to hand to the phone.
+2. On the **phone** (same Wi-Fi): set that manual proxy, open `http://mitm.it` and **trust**
+   the mitmproxy CA (iOS: Settings → General → About → Certificate Trust Settings), then
+   log into the official **ENTRENATE MVD** app.
+3. `entrenate_capture_status()` → poll until `captured: true`.
+4. `entrenate_capture_stop()` → saves the captured `deviceId` into `config.json`, kills the
+   proxy, deletes the temp files, and (if a password is stored) re-logs in to confirm the
+   id yields a usable token. Then remove the manual proxy from the phone's Wi-Fi.
+
+After that, `entrenate_login` uses the captured id automatically (priority: explicit arg →
+captured → synthetic; `entrenate_status().device_id_source` shows `captured` vs `derived`).
+
+**Credential safety.** The capture addon (`capture_addon.py`) extracts **only** the
+`deviceId` (+ nickname) — never the password or token. While the proxy runs, phone traffic
+is decrypted in memory (nothing written); `entrenate_capture_stop` tears it down and wipes
+the runtime files under `~/.config/entrenate-mcp/capture/`.
+
 ## Security
 
 - Persisting is **opt-in**: only `entrenate_login` stores anything (and only if `save`
@@ -182,8 +225,8 @@ its `exp` from the client. So the reconnect is **reactive**:
 ## Dependencies to test bookings
 
 - A **usable token**: the login must return `token != null` (device recognized). With a
-  blocked account (case B) there's no token → you must use the phone's real `deviceId` or
-  a usable account.
+  blocked account (case B) there's no token → capture the phone's real `deviceId` with the
+  [wizard](#deviceid-capture-wizard-blocked_case_b), or use a usable account.
 - The **`center_id`** must be a center where the member is active.
 - **`signalrcore`** for book/cancel (installed on its own via the PEP 723 block). Listing
   doesn't need it: they're pure GETs.

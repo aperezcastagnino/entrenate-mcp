@@ -31,8 +31,19 @@ Envuelve lo que descubrimos decompilando el APK:
     que el server manda en `onConnectedAsync`, POST con ese id, y esperar el push
     scheduleBookingBooked / scheduleBookingCanceled / scheduleBookingError.
 
-Diseño clave (login): NO hace falta conocer el FID de nadie. El deviceId se acuña
-acá (uuid5 sobre el email), estable por usuario y sobrevive el cambio de celular.
+Diseño clave (login): por defecto NO hace falta conocer el FID de nadie. El deviceId
+se acuña acá (uuid5 sobre el email), estable por usuario y sobrevive el cambio de
+celular. Eso funciona si la cuenta nunca se ató a la app oficial (gana el primer login).
+
+  WIZARD deviceId (entrenate_capture_*) — salida a blocked_case_b
+    Si la cuenta ya la usa la app oficial, el login sintético da `blocked_case_b`
+    (perfiles sin token: el device confiado es el teléfono). entrenate_capture_start
+    levanta un mitmdump local; el usuario apunta el proxy del teléfono ahí, confía el
+    CA (mitm.it) y hace login en la app; el addon (capture_addon.py) extrae SOLO el
+    `deviceId` real. entrenate_capture_stop lo guarda como propio y apaga el proxy, así
+    el MCP se presenta como ese device confiado (teléfono y MCP conviven, sin pedirle
+    al gimnasio que desvincule). Prioridad del id: explícito → capturado (config) →
+    sintético (ver _effective_device_id). Requiere mitmproxy instalado.
 
 Credenciales: por defecto los tokens/credenciales llegan como argumentos y no se
 guardan. Opcionalmente, `entrenate_login` PERSISTE la password en el Keychain de
@@ -48,6 +59,9 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
+import signal
+import socket
 import subprocess
 import threading
 import time
@@ -97,6 +111,25 @@ def _device_id_for(email: str) -> str:
     return str(uuid.uuid5(ENTRENATE_NS, email.strip().lower()))
 
 
+def _effective_device_id(nickname: str, explicit: str | None = None) -> str:
+    """deviceId a usar para `nickname`, en orden de prioridad:
+
+    1) el `explicit` que llegue por argumento,
+    2) el guardado en config (típicamente CAPTURADO del teléfono real con el wizard
+       entrenate_capture_*; es la salida a `blocked_case_b`),
+    3) el sintético determinístico (uuid5 sobre el email).
+
+    Así, una vez capturado el deviceId real, las tools de login lo usan solas sin
+    tener que pasarlo a mano."""
+    if explicit:
+        return explicit
+    cfg = _config_read()
+    stored_nick = str(cfg.get("nickname") or "").strip().lower()
+    if cfg.get("device_id") and nickname.strip().lower() == stored_nick:
+        return cfg["device_id"]
+    return _device_id_for(nickname)
+
+
 def _raw_login(nickname: str, password: str, device_id: str) -> tuple[int, object]:
     url = f"{LOGIN_BASE}{LOGIN_ENDPOINT}?language_code={LANG}"
     body = json.dumps(
@@ -118,7 +151,7 @@ def _raw_login(nickname: str, password: str, device_id: str) -> tuple[int, objec
 
 
 def _login_impl(nickname: str, password: str, device_id: str | None = None) -> dict:
-    dev = device_id or _device_id_for(nickname)
+    dev = _effective_device_id(nickname, device_id)
     status, data = _raw_login(nickname, password, dev)
 
     profiles_in = data if isinstance(data, list) else []
@@ -168,6 +201,15 @@ def _login_impl(nickname: str, password: str, device_id: str | None = None) -> d
 KEYCHAIN_SERVICE = "entrenate-mcp"
 CONFIG_DIR = os.path.expanduser("~/.config/entrenate-mcp")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+# Wizard de captura de deviceId (mitmproxy). Todo lo runtime vive bajo capture/ y se
+# borra en capture_stop; el addon está versionado junto a server.py.
+CAPTURE_DIR = os.path.join(CONFIG_DIR, "capture")
+CAPTURE_OUT = os.path.join(CAPTURE_DIR, "result.json")   # {device_id, nickname} (sin secretos)
+CAPTURE_STATE = os.path.join(CAPTURE_DIR, "state.json")  # {capture_id, pid, port, started}
+CAPTURE_LOG = os.path.join(CAPTURE_DIR, "mitm.log")      # stderr de mitmdump (diagnóstico)
+CAPTURE_ADDON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "capture_addon.py")
+CAPTURE_PORT_DEFAULT = 8080
 
 
 class _NoCreds(Exception):
@@ -237,6 +279,108 @@ def _stored_credentials(nickname: str) -> dict | None:
     cfg = _config_read()
     device_id = cfg.get("device_id") if nickname == cfg.get("nickname") else _device_id_for(nickname)
     return {"nickname": nickname, "password": pw, "device_id": device_id}
+
+
+# --------------------------------------------------------------------------- #
+# Wizard de captura de deviceId (mitmproxy). Levanta un proxy, el usuario pone
+# el teléfono a apuntar ahí y hace login en la app oficial; el addon captura el
+# `deviceId` real y lo guardamos como propio (salida a blocked_case_b).
+# --------------------------------------------------------------------------- #
+def _lan_ip() -> str:
+    """IP LAN de la Mac para que el teléfono la use como proxy. Prueba en0/en1
+    (Wi-Fi típico en macOS) y si no cae al truco del socket UDP (no manda nada)."""
+    for iface in ("en0", "en1"):
+        try:
+            out = subprocess.run(
+                ["ipconfig", "getifaddr", iface],
+                capture_output=True, text=True, timeout=3,
+            )
+            ip = out.stdout.strip()
+            if ip:
+                return ip
+        except Exception:
+            pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except Exception:
+        return "127.0.0.1"
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ProcessLookupError):
+        return False
+
+
+def _capture_state_read() -> dict:
+    try:
+        with open(CAPTURE_STATE, "r") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _capture_state_write(state: dict) -> None:
+    os.makedirs(CAPTURE_DIR, exist_ok=True)
+    with open(CAPTURE_STATE, "w") as f:
+        json.dump(state, f, indent=2)
+
+
+def _capture_result_read() -> dict | None:
+    try:
+        with open(CAPTURE_OUT, "r") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) and data.get("device_id") else None
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def _capture_cleanup_files() -> None:
+    """Borra los archivos runtime del proxy (resultado, estado, log). El result
+    NUNCA tiene secretos, pero igual no queremos dejar basura entre sesiones."""
+    for path in (CAPTURE_OUT, CAPTURE_STATE, CAPTURE_LOG):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def _capture_kill(pid: int | None) -> None:
+    """Baja el mitmdump: primero el pid guardado, después un pkill del addon por
+    las dudas (mismo espíritu que `pkill -f mitmdump` de la regla de captura)."""
+    if pid and _pid_alive(pid):
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except (OSError, ProcessLookupError):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (OSError, ProcessLookupError):
+                pass
+        for _ in range(20):  # esperar hasta ~2s a que muera
+            if not _pid_alive(pid):
+                break
+            time.sleep(0.1)
+        if _pid_alive(pid):
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except (OSError, ProcessLookupError):
+                pass
+    try:
+        subprocess.run(
+            ["pkill", "-f", os.path.basename(CAPTURE_ADDON)],
+            capture_output=True, timeout=5,
+        )
+    except Exception:
+        pass
 
 
 # Cache de sesión en memoria (por nickname): {token, device_id, centers, exp}
@@ -586,7 +730,8 @@ def entrenate_login_check(nickname: str, password: str, device_id: str | None = 
     Args:
         nickname: email / usuario del socio.
         password: contraseña (no se guarda en ningún lado).
-        device_id: opcional. Si se omite, se deriva de `nickname`.
+        device_id: opcional. Si se omite uso el guardado en config (capturado con
+            entrenate_capture_*) o el sintético derivado del `nickname`.
 
     Returns dict con: usable, token, device_id_used, http_status, profiles[], hint, raw.
       profiles[].token trae el accesstoken de cada perfil (para las tools de reservas).
@@ -616,12 +761,15 @@ def entrenate_login(
     Args:
         nickname: email / usuario del socio.
         password: contraseña.
-        device_id: opcional; si se omite se deriva del nickname (uuid5 estable).
+        device_id: opcional; si se omite uso el guardado en config (deviceId CAPTURADO
+            con entrenate_capture_*) o, si no hay, el sintético (uuid5 estable).
         save: si True (default) persiste; si False solo valida.
 
     Returns: usable, hint, http_status, device_id_used, centers[], saved, message.
+      Si hint == "blocked_case_b" agrega next_step="entrenate_capture_start" (la cuenta
+      ya está atada al teléfono; corré el wizard para capturar su deviceId real).
     """
-    dev = device_id or _device_id_for(nickname)
+    dev = _effective_device_id(nickname, device_id)
     res = _login_impl(nickname, password, dev)
     out = {
         "usable": res.get("usable"),
@@ -632,11 +780,21 @@ def entrenate_login(
     if not res.get("usable"):
         out["saved"] = False
         out["profiles"] = res.get("profiles")
-        out["message"] = (
-            f"Login no usable (hint={res.get('hint')}): no guardo nada. "
-            "Revisá usuario/contraseña, o el device (blocked_case_b = la cuenta está "
-            "atada a OTRO dispositivo; hay que desvincular desde el gimnasio)."
-        )
+        if res.get("hint") == "blocked_case_b":
+            # La cuenta ya está atada al teléfono (app oficial). Salida self-serve:
+            # el wizard captura el deviceId real del teléfono. No guardo nada todavía.
+            out["next_step"] = "entrenate_capture_start"
+            out["message"] = (
+                "Login no usable (blocked_case_b): la cuenta ya está atada a tu teléfono "
+                "(app oficial). No hace falta desvincular nada en el gimnasio: corré el "
+                "wizard entrenate_capture_start para capturar el deviceId real del "
+                "teléfono; después este mismo login va a andar solo."
+            )
+        else:
+            out["message"] = (
+                f"Login no usable (hint={res.get('hint')}): no guardo nada. "
+                "Revisá usuario/contraseña."
+            )
         return out
     profiles = res.get("profiles") or []
     centers = (profiles[0].get("centers") if profiles else []) or []
@@ -849,9 +1007,17 @@ def entrenate_status() -> dict:
     has_pw = bool(_kc_get_password(nick)) if nick else False
     sess = _session.get(nick) if nick else None
     token_valid = bool(sess and sess.get("token") and not _token_expired(sess.get("exp")))
+    dev = cfg.get("device_id")
+    # "captured" = un id real del teléfono (distinto del sintético) traído por el wizard;
+    # "derived" = el uuid5 sobre el email; None si no hay cuenta guardada.
+    if not dev or not nick:
+        dev_source = None
+    else:
+        dev_source = "derived" if dev == _device_id_for(nick) else "captured"
     return {
         "stored_nickname": nick,
-        "device_id": cfg.get("device_id"),
+        "device_id": dev,
+        "device_id_source": dev_source,
         "password_in_keychain": has_pw,
         "token_cached": bool(sess),
         "token_valid": token_valid,
@@ -890,6 +1056,222 @@ def entrenate_forget(nickname: str | None = None) -> dict:
         "forgotten": nick,
         "config_removed": config_removed,
         "message": "Password borrada del Keychain y credenciales olvidadas.",
+    }
+
+
+@mcp.tool()
+def entrenate_capture_start(port: int = CAPTURE_PORT_DEFAULT) -> dict:
+    """Arranca el wizard para capturar el `deviceId` REAL del teléfono (mitmproxy).
+
+    Para qué: si el login te da `blocked_case_b`, la cuenta ya está atada al teléfono
+    (app oficial). En vez de pedirle al gimnasio que la desvincule, capturamos el
+    `deviceId` que el teléfono ya tiene confiado y lo usamos como propio; así el MCP
+    y el teléfono conviven con el mismo id. También sirve para conseguir un id usable
+    de entrada sin pelear con el binding.
+
+    Levanta un `mitmdump` local con un addon que extrae ÚNICAMENTE el `deviceId`
+    (nunca password ni token). Después de arrancar, guiá al usuario con los `pasos`
+    que devuelve: poner el proxy en el Wi-Fi del teléfono, confiar el CA de mitm
+    (`mitm.it`) y hacer login en la app oficial. Luego llamá `entrenate_capture_status`
+    para ver si ya llegó y `entrenate_capture_stop` para guardarlo y apagar el proxy.
+
+    Requiere `mitmdump` (mitmproxy) instalado. Es idempotente: si ya hay una captura
+    viva la reusa. Una sola captura activa a la vez.
+
+    Args:
+        port: puerto del proxy (default 8080).
+
+    Returns: running, proxy_host, proxy_port, ca_url, pasos[], capture_id, already_running.
+    """
+    if not shutil.which("mitmdump"):
+        return {
+            "running": False,
+            "error": "mitmdump_not_found",
+            "message": "Falta mitmdump. Instalá mitmproxy (brew install mitmproxy) y reintentá.",
+        }
+
+    state = _capture_state_read()
+    if _pid_alive(state.get("pid")):
+        host = state.get("proxy_host") or _lan_ip()
+        return {
+            "running": True,
+            "already_running": True,
+            "proxy_host": host,
+            "proxy_port": state.get("port"),
+            "ca_url": "http://mitm.it",
+            "capture_id": state.get("capture_id"),
+            "pasos": _capture_pasos(host, state.get("port")),
+            "message": "Ya había una captura corriendo; la reuso.",
+        }
+
+    # Empezar limpio: sin resultado viejo que confunda al status.
+    _capture_cleanup_files()
+    os.makedirs(CAPTURE_DIR, exist_ok=True)
+
+    env = dict(os.environ, ENTRENATE_CAPTURE_OUT=CAPTURE_OUT)
+    log = open(CAPTURE_LOG, "w")
+    try:
+        proc = subprocess.Popen(
+            ["mitmdump", "-q", "-p", str(port), "-s", CAPTURE_ADDON],
+            stdout=subprocess.DEVNULL,
+            stderr=log,
+            env=env,
+            start_new_session=True,  # su propio grupo => lo podemos matar entero
+        )
+    except Exception as e:  # noqa: BLE001
+        log.close()
+        return {"running": False, "error": "spawn_failed", "message": str(e)}
+
+    time.sleep(1.5)  # darle un momento; si el puerto está ocupado, muere ya
+    if proc.poll() is not None:
+        log.close()
+        detail = ""
+        try:
+            with open(CAPTURE_LOG, "r") as f:
+                detail = f.read().strip()[-500:]
+        except Exception:
+            pass
+        _capture_cleanup_files()
+        return {
+            "running": False,
+            "error": "mitmdump_exited",
+            "message": f"mitmdump terminó al arrancar (¿puerto {port} ocupado?).",
+            "detail": detail,
+        }
+
+    host = _lan_ip()
+    capture_id = uuid.uuid4().hex[:8]
+    _capture_state_write(
+        {"capture_id": capture_id, "pid": proc.pid, "port": port, "proxy_host": host}
+    )
+    return {
+        "running": True,
+        "already_running": False,
+        "proxy_host": host,
+        "proxy_port": port,
+        "ca_url": "http://mitm.it",
+        "capture_id": capture_id,
+        "pasos": _capture_pasos(host, port),
+    }
+
+
+def _capture_pasos(host: str, port) -> list[str]:
+    return [
+        f"En el teléfono, Wi-Fi (misma red que esta Mac) → proxy manual: {host} : {port}.",
+        "Abrí Safari/Chrome y entrá a http://mitm.it → instalá y CONFIÁ el certificado "
+        "de mitmproxy (iOS: Ajustes → General → Información → Certificados de confianza).",
+        "Abrí la app oficial (ENTRENATE MVD) y hacé login (o cerrá y volvé a entrar).",
+        "Avisame y chequeo con entrenate_capture_status; cuando aparezca el deviceId "
+        "corro entrenate_capture_stop para guardarlo y apagar el proxy.",
+        "Después acordate de sacar el proxy manual del Wi-Fi del teléfono.",
+    ]
+
+
+@mcp.tool()
+def entrenate_capture_status(capture_id: str | None = None) -> dict:
+    """Chequea el wizard de captura: si el proxy sigue vivo y si ya llegó el deviceId.
+
+    Llamalo después de `entrenate_capture_start`, cuando el usuario dice que ya hizo
+    login en la app. Si `captured` es true, corré `entrenate_capture_stop` para
+    guardarlo y apagar el proxy.
+
+    Args:
+        capture_id: opcional; el que devolvió capture_start (solo para chequear que
+            hablamos de la misma sesión).
+
+    Returns: running, captured, device_id, nickname, proxy_host, proxy_port, capture_id.
+    """
+    state = _capture_state_read()
+    if not state:
+        return {"running": False, "captured": False, "message": "No hay ninguna captura activa."}
+    if capture_id and state.get("capture_id") and capture_id != state.get("capture_id"):
+        return {
+            "running": _pid_alive(state.get("pid")),
+            "captured": False,
+            "message": f"capture_id no coincide (activa: {state.get('capture_id')}).",
+        }
+    result = _capture_result_read()
+    return {
+        "running": _pid_alive(state.get("pid")),
+        "captured": bool(result),
+        "device_id": result.get("device_id") if result else None,
+        "nickname": result.get("nickname") if result else None,
+        "proxy_host": state.get("proxy_host"),
+        "proxy_port": state.get("port"),
+        "capture_id": state.get("capture_id"),
+    }
+
+
+@mcp.tool()
+def entrenate_capture_stop(
+    capture_id: str | None = None,
+    save: bool = True,
+    nickname: str | None = None,
+) -> dict:
+    """Termina el wizard: apaga el proxy, guarda el `deviceId` capturado y limpia todo.
+
+    Baja el `mitmdump`, y si hubo captura y `save=True` persiste el `deviceId` real en
+    el config (asociado al nickname). A partir de ahí `entrenate_login` usa ese id (ver
+    prioridad en `entrenate_status.device_id_source`). Borra los archivos temporales
+    del proxy (regla de captura: no dejar nada dando vueltas).
+
+    Si ya hay una password guardada en el Keychain para ese nickname, además reintenta
+    un login para confirmar que el id capturado da un token usable.
+
+    Args:
+        capture_id: opcional; el de capture_start.
+        save: si False, apaga el proxy y limpia pero NO guarda el deviceId.
+        nickname: a qué cuenta asociar el deviceId. Si se omite, uso el `nickname` que
+            haya venido en la captura, y si no, el guardado en config.
+
+    Returns: stopped, captured, saved, device_id, nickname, verified, cleaned.
+    """
+    state = _capture_state_read()
+    result = _capture_result_read()  # leer ANTES de matar/limpiar
+
+    _capture_kill(state.get("pid"))
+
+    device_id = result.get("device_id") if result else None
+    cap_nick = (result.get("nickname") if result else None)
+    cfg = _config_read()
+    target_nick = nickname or cap_nick or cfg.get("nickname")
+
+    saved = False
+    verified = None
+    if save and device_id and target_nick:
+        cfg["nickname"] = target_nick
+        cfg["device_id"] = device_id
+        _config_write(cfg)
+        saved = True
+        with _session_lock:
+            _session.pop(target_nick, None)  # forzar re-login con el id nuevo
+        # Si tenemos la password guardada, confirmamos que el id capturado sirve.
+        pw = _kc_get_password(target_nick)
+        if pw:
+            try:
+                res = _login_impl(target_nick, pw, device_id)
+                verified = bool(res.get("usable"))
+            except Exception:  # noqa: BLE001
+                verified = None
+
+    _capture_cleanup_files()
+
+    msg = "Proxy apagado."
+    if saved:
+        msg = f"deviceId capturado y guardado para {target_nick}. Proxy apagado."
+    elif device_id and not save:
+        msg = "deviceId capturado pero NO guardado (save=False). Proxy apagado."
+    elif not device_id:
+        msg = "No se capturó ningún deviceId (¿hiciste login con el proxy puesto?). Proxy apagado."
+    return {
+        "stopped": True,
+        "captured": bool(device_id),
+        "saved": saved,
+        "device_id": device_id,
+        "nickname": target_nick if saved else cap_nick,
+        "verified": verified,
+        "cleaned": True,
+        "message": msg,
     }
 
 
